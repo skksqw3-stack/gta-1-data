@@ -3,10 +3,6 @@ name: Convert GTA1 Assets to Python-Friendly
 on:
   push:
     branches: [ main ]
-    paths:
-      - 'gta1_assets.zip'
-      - '.github/workflows/convert-gta1.yml'
-      - 'convert_to_python.py'
   workflow_dispatch:
 
 permissions:
@@ -26,22 +22,36 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: |
-          pip install pillow
+        run: pip install pillow
 
-      - name: Create converter script
+      - name: Extract and convert (clean output)
         run: |
-          cat > convert_to_python.py <<'PYEOF'
+          python - <<'PYEOF'
           from pathlib import Path
           from zipfile import ZipFile, ZIP_DEFLATED
-          import json, struct, sys
+          import json, struct, sys, shutil
 
-          BASE = Path(__file__).parent
+          BASE = Path(".").resolve()
           SRC_ZIP = BASE / "gta1_assets.zip"
-          EXTRACT_DIR = BASE / "_gta1_src"
-          OUT_DIR = BASE / "_gta1_python"
-          OUT_ZIP = BASE / "gta1_assets_python.zip"
+          WORK_DIR = BASE / "_work"
+          OUT_DIR = BASE / "_output"
 
+          # پاکسازی کامل پوشه‌های قبلی
+          for d in (WORK_DIR, OUT_DIR):
+              if d.exists():
+                  shutil.rmtree(d)
+              d.mkdir()
+
+          if not SRC_ZIP.exists():
+              print("[ERROR] gta1_assets.zip not found!")
+              sys.exit(1)
+
+          # 1) استخراج منبع اصلی
+          with ZipFile(SRC_ZIP, "r") as zf:
+              zf.extractall(WORK_DIR)
+              print(f"[OK] source extracted: {len(zf.namelist())} files")
+
+          # 2) پالت رنگ
           def load_palette(path):
               data = path.read_bytes()
               pal = []
@@ -51,7 +61,11 @@ jobs:
                   pal.append((0, 0, 0))
               return pal
 
-          def save_png_optional(data, w, h, palette, out_png):
+          pal_file = WORK_DIR / "gtadata" / "f_pal.raw"
+          palette = load_palette(pal_file) if pal_file.exists() else [(0,0,0)]*256
+          print(f"[OK] palette: {len(palette)} colors")
+
+          def save_png(data, w, h, out_png):
               try:
                   from PIL import Image
                   img = Image.new("P", (w, h))
@@ -63,7 +77,7 @@ jobs:
               except Exception:
                   return False
 
-          def guess_dimensions(n):
+          def guess_dims(n):
               for w in [16, 32, 64, 96, 128, 192, 256, 320, 480, 640]:
                   if n % w == 0:
                       h = n // w
@@ -73,9 +87,9 @@ jobs:
 
           def parse_rat(path):
               data = path.read_bytes()
-              count = len(data) // 4
-              offsets = list(struct.unpack(f"<{count}I", data[:count*4]))
-              return {"count": count, "offsets": offsets}
+              c = len(data) // 4
+              offsets = list(struct.unpack(f"<{c}I", data[:c*4]))
+              return {"count": c, "offsets": offsets}
 
           def parse_fxt(path):
               data = path.read_bytes()
@@ -91,127 +105,95 @@ jobs:
                   texts.append(cur.decode("cp1252", errors="ignore"))
               return {"strings": texts}
 
-          def convert_file(src, rel, out_root, palette):
+          # 3) تبدیل فایل‌ها
+          report = []
+          for src in WORK_DIR.rglob("*"):
+              if not src.is_file():
+                  continue
+              rel = src.relative_to(WORK_DIR)
               suffix = src.suffix.lower()
-              out_dir = out_root / rel.parent
+              out_dir = OUT_DIR / rel.parent
               out_dir.mkdir(parents=True, exist_ok=True)
-              info = {"source": str(rel), "size": src.stat().st_size, "type": suffix, "outputs": []}
+              entry = {"source": str(rel), "size": src.stat().st_size, "outputs": []}
 
-              if suffix == ".raw":
-                  data = src.read_bytes()
-                  w, h = guess_dimensions(len(data))
-                  png_path = out_dir / (src.stem + f".{w}x{h}.png")
-                  ok = save_png_optional(data, w, h, palette, png_path)
-                  meta = {
-                      "file": src.name, "size": len(data),
-                      "guessed_width": w, "guessed_height": h,
-                      "first_64_bytes_hex": data[:64].hex(),
-                      "png_generated": ok
-                  }
-                  (out_dir / (src.stem + ".json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
-                  info["outputs"] = [f"{src.stem}.json"] + ([png_path.name] if ok else [])
-                  return info
+              try:
+                  if suffix == ".raw":
+                      data = src.read_bytes()
+                      w, h = guess_dims(len(data))
+                      png = out_dir / f"{src.stem}.{w}x{h}.png"
+                      ok = save_png(data, w, h, png)
+                      meta = {"file": src.name, "size": len(data), "width": w, "height": h,
+                              "first_64_hex": data[:64].hex(), "png": ok}
+                      (out_dir / f"{src.stem}.raw.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                      entry["outputs"] = [f"{src.stem}.raw.json"] + ([png.name] if ok else [])
 
-              if suffix == ".rat":
-                  try:
-                      parsed = parse_rat(src)
-                  except Exception as e:
-                      parsed = {"error": str(e)}
-                  (out_dir / (src.stem + ".rat.json")).write_text(json.dumps(parsed, indent=2), encoding="utf-8")
-                  info["outputs"] = [f"{src.stem}.rat.json"]
-                  return info
+                  elif suffix == ".rat":
+                      p = parse_rat(src)
+                      (out_dir / f"{src.stem}.rat.json").write_text(json.dumps(p, indent=2), encoding="utf-8")
+                      entry["outputs"] = [f"{src.stem}.rat.json"]
 
-              if suffix in (".fon", ".g24", ".cmp", ".dat"):
-                  data = src.read_bytes()
-                  meta = {"file": src.name, "size": len(data), "first_256_bytes_hex": data[:256].hex()}
-                  (out_dir / (src.stem + suffix + ".json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
-                  info["outputs"] = [f"{src.stem}{suffix}.json"]
-                  return info
+                  elif suffix == ".fxt":
+                      p = parse_fxt(src)
+                      (out_dir / f"{src.stem}.fxt.json").write_text(json.dumps(p, indent=2, ensure_ascii=False), encoding="utf-8")
+                      (out_dir / f"{src.stem}.fxt.txt").write_text("\n".join(p["strings"]), encoding="utf-8")
+                      entry["outputs"] = [f"{src.stem}.fxt.json", f"{src.stem}.fxt.txt"]
 
-              if suffix == ".gry":
-                  data = src.read_bytes()
-                  w, h = guess_dimensions(len(data))
-                  png_path = out_dir / (src.stem + f".{w}x{h}.png")
-                  ok = save_png_optional(data, w, h, palette, png_path)
-                  meta = {"file": src.name, "size": len(data), "guessed_width": w, "guessed_height": h, "png_generated": ok}
-                  (out_dir / (src.stem + ".gry.json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
-                  info["outputs"] = [f"{src.stem}.gry.json"] + ([png_path.name] if ok else [])
-                  return info
+                  elif suffix == ".gry":
+                      data = src.read_bytes()
+                      w, h = guess_dims(len(data))
+                      png = out_dir / f"{src.stem}.{w}x{h}.png"
+                      ok = save_png(data, w, h, png)
+                      meta = {"file": src.name, "size": len(data), "width": w, "height": h, "png": ok}
+                      (out_dir / f"{src.stem}.gry.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                      entry["outputs"] = [f"{src.stem}.gry.json"] + ([png.name] if ok else [])
 
-              if suffix == ".fxt":
-                  parsed = parse_fxt(src)
-                  (out_dir / (src.stem + ".fxt.json")).write_text(json.dumps(parsed, indent=2, ensure_ascii=False), encoding="utf-8")
-                  (out_dir / (src.stem + ".fxt.txt")).write_text("\n".join(parsed["strings"]), encoding="utf-8")
-                  info["outputs"] = [f"{src.stem}.fxt.json", f"{src.stem}.fxt.txt"]
-                  return info
+                  elif suffix == ".ini":
+                      txt = src.read_text(encoding="cp1252", errors="ignore")
+                      (out_dir / f"{src.stem}.ini.txt").write_text(txt, encoding="utf-8")
+                      entry["outputs"] = [f"{src.stem}.ini.txt"]
 
-              if suffix == ".ini":
-                  txt = src.read_text(encoding="cp1252", errors="ignore")
-                  (out_dir / (src.stem + ".ini.txt")).write_text(txt, encoding="utf-8")
-                  info["outputs"] = [f"{src.stem}.ini.txt"]
-                  return info
+                  else:
+                      data = src.read_bytes()
+                      meta = {"file": src.name, "size": len(data), "first_256_hex": data[:256].hex()}
+                      (out_dir / f"{src.stem}{suffix}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                      entry["outputs"] = [f"{src.stem}{suffix}.json"]
 
-              data = src.read_bytes()
-              meta = {"file": src.name, "size": len(data), "first_64_bytes_hex": data[:64].hex()}
-              (out_dir / (src.stem + ".meta.json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
-              info["outputs"] = [f"{src.stem}.meta.json"]
-              return info
+                  report.append(entry)
+                  print(f"  [OK] {rel}")
+              except Exception as e:
+                  print(f"  [ERR] {rel}: {e}")
+                  report.append({"source": str(rel), "error": str(e)})
 
-          def main():
-              if not SRC_ZIP.exists():
-                  print(f"[ERROR] {SRC_ZIP} not found!")
-                  sys.exit(1)
-              EXTRACT_DIR.mkdir(exist_ok=True)
-              with ZipFile(SRC_ZIP, "r") as zf:
-                  zf.extractall(EXTRACT_DIR)
-                  print(f"[OK] extracted {len(zf.namelist())} files")
+          (OUT_DIR / "conversion_report.json").write_text(
+              json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+          )
 
-              OUT_DIR.mkdir(exist_ok=True)
-              pal_path = EXTRACT_DIR / "gtadata" / "f_pal.raw"
-              palette = load_palette(pal_path) if pal_path.exists() else [(0,0,0)]*256
-              print(f"[OK] palette: {len(palette)} colors")
-
-              report = []
-              for src in EXTRACT_DIR.rglob("*"):
-                  if not src.is_file():
-                      continue
-                  rel = src.relative_to(EXTRACT_DIR)
-                  try:
-                      info = convert_file(src, rel, OUT_DIR, palette)
-                      report.append(info)
-                      print(f"  [OK] {rel}")
-                  except Exception as e:
-                      print(f"  [ERR] {rel}: {e}")
-                      report.append({"source": str(rel), "error": str(e)})
-
-              (OUT_DIR / "conversion_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-
-              with ZipFile(OUT_ZIP, "w", ZIP_DEFLATED, compresslevel=9) as zf:
-                  for p in OUT_DIR.rglob("*"):
-                      if p.is_file():
-                          zf.write(p, p.relative_to(OUT_DIR))
-              print(f"[DONE] {OUT_ZIP.name} = {OUT_ZIP.stat().st_size/1024/1024:.2f} MB")
-
-          if __name__ == "__main__":
-              main()
+          # 4) ساخت تنها خروجی نهایی (بدون هیچ zip تودرتو)
+          final_zip = BASE / "gta1_assets_python.zip"
+          if final_zip.exists():
+              final_zip.unlink()
+          with ZipFile(final_zip, "w", ZIP_DEFLATED, compresslevel=9) as zf:
+              for p in OUT_DIR.rglob("*"):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(OUT_DIR))
+          print(f"[DONE] {final_zip.name} = {final_zip.stat().st_size/1024/1024:.2f} MB")
           PYEOF
 
-      - name: Run converter
-        run: python convert_to_python.py
+      - name: Cleanup temporary folders
+        run: |
+          rm -rf _work _output
 
-      - name: Commit generated zip back to repo
+      - name: Remove old output if exists and replace
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          # فقط فایل خروجی نهایی رو اضافه کن
           git add gta1_assets_python.zip
-          git add conversion_report.json 2>/dev/null || true
-          git commit -m "Auto-convert GTA1 assets to python-friendly formats" || echo "No changes to commit"
+          git commit -m "Clean single-file conversion output (no nested zips)" || echo "No changes"
           git push || echo "Nothing to push"
 
-      - name: Upload as artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: gta1-assets-python
-          path: |
-            gta1_assets_python.zip
-            _gta1_python/conversion_report.json
+          path: gta1_assets_python.zip
